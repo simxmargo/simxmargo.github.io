@@ -1,4 +1,5 @@
 import { supabaseBrowser } from '@/lib/supabase/browser'
+import { fnErrorMessage } from '@/lib/admin/fnError'
 import type { Platform, SocialStat } from '@/lib/mediakit-types'
 
 // Browser-only data layer for the "simxmargo" social_stats table. This replicates
@@ -101,5 +102,66 @@ export async function saveSocial(idOrPlatform: string, patch: SocialSavePatch): 
   updates.updated_at = new Date().toISOString()
 
   const { error } = await sb.from('social_stats').update(updates).eq('platform', idOrPlatform)
+  if (error) throw new Error(error.message)
+}
+
+// Client half of the `sync-socials` Edge Function: pulls live follower counts for
+// TikTok / Instagram / Facebook from ScrapeCreators and writes them server-side
+// (the same function runs daily from pg_cron). Omit `platform` to sync all three.
+export interface SyncResult {
+  platform: string
+  ok: boolean
+  followers?: number
+  previous?: number
+  error?: string
+}
+
+export async function syncSocials(platform?: string): Promise<SyncResult[]> {
+  const sb = supabaseBrowser
+  if (!sb) throw new Error('Studio is not configured.')
+  try {
+    const { data, error } = await sb.functions.invoke('sync-socials', { body: platform ? { platform } : {} })
+    if (error) throw error
+    return Array.isArray(data?.results) ? (data.results as SyncResult[]) : []
+  } catch (e) {
+    throw new Error(await fnErrorMessage(e, 'Could not sync follower counts.'))
+  }
+}
+
+// Auto-sync settings (app_settings id=1, migration 0021). The hourly cron tick reads
+// these and only spends credits when sync is on and the interval has elapsed.
+export const SYNC_INTERVALS = [6, 12, 24, 48, 168] as const
+export type SyncInterval = (typeof SYNC_INTERVALS)[number]
+
+export interface SyncSettings {
+  enabled: boolean
+  everyHours: SyncInterval
+  lastRun: string | null
+}
+
+export async function readSyncSettings(): Promise<SyncSettings> {
+  const sb = supabaseBrowser
+  if (!sb) throw new Error('Studio is not configured.')
+  const { data, error } = await sb
+    .from('app_settings')
+    .select('social_sync_enabled,social_sync_every_hours,social_sync_last_run')
+    .eq('id', 1)
+    .maybeSingle()
+  if (error) throw new Error(error.message)
+  const every = Number(data?.social_sync_every_hours ?? 24)
+  return {
+    enabled: data?.social_sync_enabled !== false,
+    everyHours: (SYNC_INTERVALS as readonly number[]).includes(every) ? (every as SyncInterval) : 24,
+    lastRun: data?.social_sync_last_run ?? null,
+  }
+}
+
+export async function saveSyncSettings(patch: { enabled?: boolean; everyHours?: SyncInterval }): Promise<void> {
+  const sb = supabaseBrowser
+  if (!sb) throw new Error('Studio is not configured.')
+  const row: Record<string, unknown> = { updated_at: new Date().toISOString() }
+  if (patch.enabled !== undefined) row.social_sync_enabled = patch.enabled
+  if (patch.everyHours !== undefined) row.social_sync_every_hours = patch.everyHours
+  const { error } = await sb.from('app_settings').update(row).eq('id', 1)
   if (error) throw new Error(error.message)
 }

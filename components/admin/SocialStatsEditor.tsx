@@ -3,7 +3,15 @@
 import { useEffect, useState, type FormEvent } from 'react'
 import { BarChart3, AlertTriangle, Check, RefreshCw, Lock } from 'lucide-react'
 import { useQueryClient } from '@tanstack/react-query'
-import { saveSocial } from '@/lib/admin/resources/socials'
+import {
+  saveSocial,
+  syncSocials,
+  readSyncSettings,
+  saveSyncSettings,
+  SYNC_INTERVALS,
+  type SyncInterval,
+  type SyncSettings,
+} from '@/lib/admin/resources/socials'
 import { useAdminResource, adminKeys, type AdminFetchError } from '@/lib/admin/queries'
 import type { Platform, SocialStat } from '@/lib/mediakit-types'
 import { formatCount } from '@/lib/mediakit-types'
@@ -14,10 +22,29 @@ import { StatRowsSkeleton } from '@/components/admin/Skeleton'
 // Reads /api/admin/socials via the shared admin query cache → one card per
 // platform; per-card PUT saves a single platform. Manual is the source of truth.
 //
-// AUTO-FETCH: only TikTok + Instagram have a working keyless scrape (see
-// lib/social/scrape.ts). Facebook exposes no public count and needs a Graph token
-// the creator can't get, so it's MANUAL ONLY — no Fetch button, just a clear badge.
-const FETCHABLE = new Set<string>(['tiktok', 'instagram'])
+// AUTO-SYNC: TikTok, Instagram and Facebook follower counts are pulled from
+// ScrapeCreators by the `sync-socials` Edge Function — on the admin's schedule
+// (toggle + interval in app_settings; pg_cron ticks hourly, migration 0021) and on
+// demand from the buttons here. Other platforms stay manual.
+const FETCHABLE = new Set<string>(['tiktok', 'instagram', 'facebook'])
+
+type SyncNote = { ok: boolean; text: string }
+
+const INTERVAL_LABELS: Record<SyncInterval, string> = {
+  6: 'Every 6 hours',
+  12: 'Every 12 hours',
+  24: 'Daily',
+  48: 'Every 2 days',
+  168: 'Weekly',
+}
+const CREDITS_PER_RUN = 3
+
+function formatSyncedAt(iso: string | null | undefined): string {
+  if (!iso) return 'never'
+  const d = new Date(iso)
+  if (Number.isNaN(d.getTime())) return 'never'
+  return d.toLocaleString(undefined, { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })
+}
 
 // Editable card row. We extend SocialStat with a UI-only `visible` flag (the
 // public kit hides non-visible platforms) so the editor can toggle it locally.
@@ -79,6 +106,32 @@ export function SocialStatsEditor() {
   const qc = useQueryClient()
   const [rows, setRows] = useState<SocialRow[]>([])
   const [saveState, setSaveState] = useState<Record<string, SaveState>>({})
+  // 'all' while the header button runs, a platform while its Fetch runs, else null.
+  const [syncing, setSyncing] = useState<string | null>(null)
+  const [syncNotes, setSyncNotes] = useState<Record<string, SyncNote>>({})
+  const [syncError, setSyncError] = useState<string | null>(null)
+  const [settings, setSettings] = useState<SyncSettings | null>(null)
+  const [settingsError, setSettingsError] = useState<string | null>(null)
+
+  useEffect(() => {
+    readSyncSettings()
+      .then(setSettings)
+      .catch((e) => setSettingsError(e instanceof Error ? e.message : 'Could not load auto-sync settings.'))
+  }, [])
+
+  // Optimistic: flip locally, write, roll back on failure.
+  async function updateSettings(patch: { enabled?: boolean; everyHours?: SyncInterval }) {
+    if (!settings) return
+    const before = settings
+    setSettings({ ...settings, ...patch })
+    setSettingsError(null)
+    try {
+      await saveSyncSettings(patch)
+    } catch (e) {
+      setSettings(before)
+      setSettingsError(e instanceof Error ? e.message : 'Could not save auto-sync settings.')
+    }
+  }
 
   // Seed editable rows from the cached query data.
   useEffect(() => {
@@ -114,6 +167,52 @@ export function SocialStatsEditor() {
     }
   }
 
+  // Pull live counts now. Only the synced rows are patched locally, so unsaved edits
+  // in other cards survive; the cache is marked stale (no refetch → no reseed).
+  async function runSync(platform?: string) {
+    setSyncing(platform ?? 'all')
+    setSyncError(null)
+    try {
+      const results = await syncSocials(platform)
+      const now = new Date().toISOString()
+      const notes: Record<string, SyncNote> = {}
+      for (const r of results) {
+        notes[r.platform] = r.ok
+          ? { ok: true, text: `Updated to ${(r.followers ?? 0).toLocaleString()}` }
+          : { ok: false, text: r.error ?? 'Could not read the count.' }
+      }
+      setSyncNotes((prev) => ({ ...prev, ...notes }))
+      setRows((prev) =>
+        prev.map((row) => {
+          const r = results.find((x) => x.platform === row.platform)
+          return r?.ok && typeof r.followers === 'number'
+            ? { ...row, followers: r.followers, source: 'api', syncedAt: now }
+            : row
+        }),
+      )
+      qc.invalidateQueries({ queryKey: adminKeys.socials, refetchType: 'none' })
+      if (!platform) setSettings((prev) => (prev ? { ...prev, lastRun: now } : prev))
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Could not sync follower counts.'
+      if (platform) setSyncNotes((prev) => ({ ...prev, [platform]: { ok: false, text: msg } }))
+      else setSyncError(msg)
+    } finally {
+      setSyncing(null)
+    }
+  }
+
+  const nextRun =
+    settings?.enabled && settings.lastRun
+      ? new Date(Date.parse(settings.lastRun) + settings.everyHours * 3_600_000).toISOString()
+      : null
+  const creditsPerMonth = settings ? Math.round((CREDITS_PER_RUN * 30 * 24) / settings.everyHours) : 0
+
+  const lastSynced = rows
+    .filter((r) => FETCHABLE.has(r.platform) && r.syncedAt)
+    .map((r) => r.syncedAt as string)
+    .sort()
+    .pop()
+
   const totalReach = rows.reduce((sum, r) => sum + (r.visible ? r.followers : 0), 0)
   const ready = !q.isLoading && !q.isError
   const loadError = q.error ? q.error.message : 'Could not load social stats.'
@@ -125,23 +224,59 @@ export function SocialStatsEditor() {
         <div>
           <h1 className="page-title display">Social stats</h1>
           <p className="page-sub">
-            Numbers shown on your public kit. Auto-fetch pulls TikTok &amp; Instagram; the rest is by hand.
+            Numbers shown on your public kit. TikTok, Instagram &amp; Facebook followers can update by themselves.
           </p>
         </div>
         <div className="head-aside">
           {ready && hasFetchable && (
             <div className="head-fetch">
+              <div className="flex items-center gap-3">
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={settings?.enabled ?? false}
+                  aria-label="Auto-sync follower counts"
+                  disabled={!settings}
+                  onClick={() => settings && updateSettings({ enabled: !settings.enabled })}
+                  className="switch"
+                >
+                  <span className="switch-knob" />
+                </button>
+                <span className="flabel" style={{ margin: 0 }}>
+                  Auto-sync {settings ? (settings.enabled ? 'on' : 'off') : ''}
+                </span>
+              </div>
+              <select
+                className="select"
+                aria-label="How often to sync"
+                disabled={!settings?.enabled}
+                value={settings?.everyHours ?? 24}
+                onChange={(e) => updateSettings({ everyHours: Number(e.target.value) as SyncInterval })}
+              >
+                {SYNC_INTERVALS.map((h) => (
+                  <option key={h} value={h}>
+                    {INTERVAL_LABELS[h]}
+                  </option>
+                ))}
+              </select>
               <button
                 type="button"
                 className="btn btn-ghost"
-                disabled
-                title="Auto-fetch is temporarily off."
+                disabled={syncing !== null}
+                onClick={() => runSync()}
               >
-                <RefreshCw size={15} aria-hidden="true" /> Auto-fetch
+                <RefreshCw size={15} aria-hidden="true" /> {syncing === 'all' ? 'Syncing…' : 'Sync now'}
               </button>
               <p className="head-note">
-                Auto-fetch is temporarily off — type the follower counts and Save.
+                Last synced {formatSyncedAt(settings?.lastRun ?? lastSynced)}
+                {settings?.enabled && nextRun ? ` · next ~${formatSyncedAt(nextRun)}` : ''}
+                {settings?.enabled ? ` · ${CREDITS_PER_RUN} credits a run (~${creditsPerMonth}/month)` : ''}
               </p>
+              {settingsError && (
+                <p className="head-note" role="alert" style={{ color: 'var(--danger)' }}>
+                  {settingsError}
+                </p>
+              )}
             </div>
           )}
           {ready && rows.length > 0 && (
@@ -158,6 +293,13 @@ export function SocialStatsEditor() {
           )}
         </div>
       </header>
+
+      {syncError && (
+        <div className="banner banner-error" role="alert">
+          <AlertTriangle size={18} className="shrink-0" aria-hidden="true" />
+          <span>{syncError}</span>
+        </div>
+      )}
 
       {q.isLoading && <StatRowsSkeleton />}
 
@@ -181,6 +323,7 @@ export function SocialStatsEditor() {
           {rows.map((row) => {
             const state = saveState[row.platform] ?? 'idle'
             const fetchable = FETCHABLE.has(row.platform)
+            const note = syncNotes[row.platform]
             const brand = BRAND_META[row.platform as keyof typeof BRAND_META]
             return (
               <form
@@ -200,7 +343,7 @@ export function SocialStatsEditor() {
                     <div>
                       <h2 className="card-title">{platformLabel(row.platform)}</h2>
                       <span className={fetchable ? 'pill' : 'pill pill-muted'} style={{ marginTop: 4 }}>
-                        {fetchable ? 'Auto-fetch ready' : (
+                        {fetchable ? 'Auto-synced daily' : (
                           <>
                             <Lock size={10} aria-hidden="true" style={{ marginRight: 4, verticalAlign: '-1px' }} />
                             Manual only
@@ -263,10 +406,11 @@ export function SocialStatsEditor() {
                         <button
                           type="button"
                           className="chip-btn"
-                          disabled
-                          title="Auto-fetch is temporarily off — enter the count manually."
+                          disabled={syncing !== null}
+                          onClick={() => runSync(row.platform)}
                         >
-                          <RefreshCw size={12} aria-hidden="true" /> Fetch
+                          <RefreshCw size={12} aria-hidden="true" />{' '}
+                          {syncing === row.platform || syncing === 'all' ? 'Fetching…' : 'Fetch'}
                         </button>
                       ) : (
                         <span className="chip-muted">
@@ -283,6 +427,11 @@ export function SocialStatsEditor() {
                       value={String(row.followers)}
                       onChange={(e) => patchRow(row.platform, { followers: toFollowers(e.target.value) })}
                     />
+                    {fetchable && (
+                      <p className="head-note" role={note && !note.ok ? 'alert' : undefined} style={note && !note.ok ? { color: 'var(--danger)' } : undefined}>
+                        {note ? note.text : `Last synced ${formatSyncedAt(row.syncedAt)}`}
+                      </p>
+                    )}
                   </div>
 
                   <div className="field">
