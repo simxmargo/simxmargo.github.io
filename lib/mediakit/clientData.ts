@@ -10,6 +10,7 @@
 // Returns null on missing config / any error / not-yet-published, so the caller
 // keeps the build-time SSR snapshot instead of flashing an empty page.
 import { createClient, type SupabaseClient } from '@supabase/supabase-js'
+import { PUBLIC_PROFILE_COLUMNS } from '@/lib/mediakit/publicProfileColumns'
 import type {
   BrandMedia,
   BrandMetrics,
@@ -46,10 +47,10 @@ function mapProfile(r: any): PublicProfile {
     niche: r.niche ?? '',
     audience: r.audience ?? '',
     replyToEmail: r.reply_to_email ?? '',
-    mailingAddress: r.mailing_address ?? '',
+    mailingAddress: '', // private: visitors can't read it (0022)
     mediaKitUrl: r.media_kit_url ?? '',
     totalFollowers: r.total_followers ?? null,
-    rateCard: (r.rate_card ?? []) as RateCardItem[],
+    rateCard: (r.public_rate_card ?? []) as RateCardItem[], // prices already dropped by the DB when hidden (0022)
     showRates: r.show_rates !== false, // default true (column added in 0009)
     showRatesSection: r.show_rates_section !== false, // default true (column added in 0011)
     pressLogos: r.press_logos ?? [],
@@ -99,7 +100,7 @@ export async function getMediaKitClient(): Promise<MediaKitData | null> {
   if (!supabaseAnon) return null
   try {
     const [profileRes, socialsRes, brandsRes] = await Promise.all([
-      supabaseAnon.from('public_profile').select('*').eq('id', 1).eq('is_published', true).maybeSingle(),
+      supabaseAnon.from('public_profile').select(PUBLIC_PROFILE_COLUMNS).eq('id', 1).eq('is_published', true).maybeSingle(),
       supabaseAnon.from('social_stats').select('*').eq('is_visible', true).order('sort_order', { ascending: true }),
       supabaseAnon
         .from('portfolio_brands')

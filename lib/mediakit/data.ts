@@ -7,6 +7,7 @@
 import { cache } from 'react'
 import { supabasePublic, isSupabaseConfigured } from '@/lib/supabase/public'
 import { mockMediaKit } from '@/lib/mock/mediakit'
+import { PUBLIC_PROFILE_COLUMNS } from '@/lib/mediakit/publicProfileColumns'
 import type {
   BrandMedia,
   BrandMetrics,
@@ -32,10 +33,10 @@ function mapProfile(r: any): PublicProfile {
     niche: r.niche ?? '',
     audience: r.audience ?? '',
     replyToEmail: r.reply_to_email ?? '',
-    mailingAddress: r.mailing_address ?? '',
+    mailingAddress: '', // private: visitors can't read it (0022)
     mediaKitUrl: r.media_kit_url ?? '',
     totalFollowers: r.total_followers ?? null,
-    rateCard: (r.rate_card ?? []) as RateCardItem[],
+    rateCard: (r.public_rate_card ?? []) as RateCardItem[], // prices already dropped by the DB when hidden (0022)
     showRates: r.show_rates !== false, // default true (column added in 0009)
     showRatesSection: r.show_rates_section !== false, // default true (column added in 0011)
     pressLogos: r.press_logos ?? [],
@@ -120,7 +121,7 @@ export const getMediaKit = cache(async (): Promise<MediaKitData> => {
   if (!isSupabaseConfigured) return mockMediaKit
   try {
     const [profileRes, socialsRes, brandsRes] = await Promise.all([
-      supabasePublic.from('public_profile').select('*').eq('id', 1).eq('is_published', true).maybeSingle(),
+      supabasePublic.from('public_profile').select(PUBLIC_PROFILE_COLUMNS).eq('id', 1).eq('is_published', true).maybeSingle(),
       supabasePublic.from('social_stats').select('*').eq('is_visible', true).order('sort_order', { ascending: true }),
       supabasePublic
         .from('portfolio_brands')
