@@ -14,6 +14,7 @@
 --      whole rows, and Postgres rejects writes to a generated column.)
 --   2. anon loses table-wide access and gets SELECT on the public columns only.
 --      The signed-in admin is untouched and still reads and writes rate_card.
+--   3. The published-row policy covers anon only, so a signed-in non-admin sees no row.
 --
 -- ADDING A COLUMN to public_profile that the public page needs? Grant it here and
 -- list it in lib/mediakit/publicProfileColumns.ts. Until then it stays private.
@@ -71,5 +72,12 @@ grant select (
   public_rate_card, show_rates, show_rates_section, press_logos, theme, seo, content,
   is_published, updated_at
 ) on public.public_profile to anon;
+
+-- Column grants can't separate the admin from any other signed-in account: both are
+-- `authenticated`. So signed-in users reach this table through "admin all" (is_admin())
+-- only, and the published-row policy (0003) is for visitors alone.
+drop policy if exists "public read published" on public.public_profile;
+create policy "public read published" on public.public_profile
+  for select to anon using (is_published = true);
 
 commit;
